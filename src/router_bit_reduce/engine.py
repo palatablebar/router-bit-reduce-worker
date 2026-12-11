@@ -60,7 +60,7 @@ class RouterBitAlignmentEngine:
 
         self._accum_state: ShardAccumulatorState = self._reduce.empty_state("live-root")
         self._last_rank: RankReductionResult = self._reduce.finalize_ranking(self._accum_state)
-        self._last_gate: TearoutGateReport = self._gate.evaluate(self._last_rank.ranked_entries)
+        self._last_gate: TearoutGateReport = self._gate.evaluate_state(self._accum_state, self._reduce)
         self._last_snapshot: Optional[ChiploadSnapshotRecord] = None
         self._restore_from_wal_snapshot(r.version)
 
@@ -79,7 +79,7 @@ class RouterBitAlignmentEngine:
 
     def _refresh_views(self) -> None:
         self._last_rank = self._reduce.finalize_ranking(self._accum_state)
-        self._last_gate = self._gate.evaluate(self._last_rank.ranked_entries)
+        self._last_gate = self._gate.evaluate_state(self._accum_state, self._reduce)
 
     def _propagate_rule(
         self, rule: ToolingRuleSpec, restored_weights: RankWeightVector | None = None, step_index: int = 0
@@ -145,6 +145,7 @@ class RouterBitAlignmentEngine:
                     "quarantined_count": self._last_gate.quarantined_count,
                     "mean_tearout_index": self._last_gate.mean_tearout_index,
                     "drift_alert": self._last_gate.drift_alert,
+                    "isolated_bucket_count": self._last_gate.isolated_bucket_count,
                 },
             )
             return self._build_batch_response(commit_key, False, ingest_summary, grad_clipped)
@@ -215,6 +216,18 @@ class RouterBitAlignmentEngine:
                 "ranking_digest": self._last_rank.ranking_digest,
             }
 
+    @staticmethod
+    def _gate_views(report: TearoutGateReport) -> Dict[str, object]:
+        return {
+            "approved_rankings": [asdict(e) for e in report.approved_entries],
+            "quarantined_audits": [asdict(q) for q in report.quarantined_audits],
+            "machine_rankings": {
+                machine: [asdict(e) for e in entries]
+                for machine, entries in report.machine_rankings.items()
+            },
+            "cutter_change_decisions": [asdict(d) for d in report.change_decisions],
+        }
+
     def _build_batch_response(
         self, commit_key: str, replayed: bool, ingest_summary: Dict[str, int], grad_clipped: bool
     ) -> Dict[str, object]:
@@ -228,8 +241,9 @@ class RouterBitAlignmentEngine:
             "mean_tearout_index": self._last_gate.mean_tearout_index,
             "drift_alert": self._last_gate.drift_alert,
             "species_weight_sums": self._last_gate.species_weight_sums,
-            "approved_rankings": [asdict(e) for e in self._last_gate.approved_entries],
-            "quarantined_audits": [asdict(q) for q in self._last_gate.quarantined_audits],
+            **self._gate_views(self._last_gate),
+            "isolated_bucket_count": self._last_gate.isolated_bucket_count,
+            "effective_ranking_digest": self._last_gate.effective_ranking_digest,
             "ranking_digest": self._last_rank.ranking_digest,
             "snapshot_digest": self._last_snapshot.digest if self._last_snapshot else "",
             "snapshot_seq": self._last_snapshot.seq_no if self._last_snapshot else 0,
@@ -245,9 +259,11 @@ class RouterBitAlignmentEngine:
                 "bucket_count": len(self._accum_state.buckets),
                 "state_digest": self._accum_state.state_digest,
                 "ranking_digest": self._last_rank.ranking_digest,
+                "effective_ranking_digest": self._last_gate.effective_ranking_digest,
+                "isolated_bucket_count": self._last_gate.isolated_bucket_count,
                 "snapshot_seq": self._last_snapshot.seq_no if self._last_snapshot else 0,
                 "snapshot_digest": self._last_snapshot.digest if self._last_snapshot else "",
-                "approved_rankings": [asdict(e) for e in self._last_gate.approved_entries],
+                **self._gate_views(self._last_gate),
                 "quarantined_count": self._last_gate.quarantined_count,
             }
 
@@ -261,6 +277,9 @@ class RouterBitAlignmentEngine:
                 "rolling_drift_delta": self._last_gate.rolling_drift_delta,
                 "drift_alert": self._last_gate.drift_alert,
                 "quarantined_audits": [asdict(q) for q in self._last_gate.quarantined_audits],
+                "cutter_change_decisions": [asdict(d) for d in self._last_gate.change_decisions],
+                "isolated_bucket_count": self._last_gate.isolated_bucket_count,
+                "effective_ranking_digest": self._last_gate.effective_ranking_digest,
                 "wal": self._wal.audit_summary(limit=limit),
             }
 

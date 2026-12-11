@@ -17,7 +17,7 @@ from router_bit_reduce.cutter_rank_reduce.models import (
 from router_bit_reduce.cutter_rank_reduce.service import CutterRankReduceService
 from router_bit_reduce.flute_feed_norm.models import FeedNormConfig, SpeciesFeedStats
 from router_bit_reduce.flute_feed_norm.service import FluteFeedNormService
-from router_bit_reduce.tearout_risk_gate.models import TearoutGateConfig
+from router_bit_reduce.tearout_risk_gate.models import TearoutGateConfig, TearoutGateReport
 from router_bit_reduce.tearout_risk_gate.service import TearoutRiskGateService
 from router_bit_reduce.timber_spec_ingest.models import (
     CutterCandidateRecord,
@@ -87,12 +87,13 @@ class CutterParityProbeService:
         partitions: Sequence[Sequence[CutterCandidateRecord]],
         rule_version: int,
         watermark_ts: int,
-    ) -> Tuple[Dict[str, SpeciesFeedStats], RankReductionResult, RankWeightVector]:
+    ) -> Tuple[Dict[str, SpeciesFeedStats], RankReductionResult, RankWeightVector, TearoutGateReport]:
         ingest_svc = TimberSpecIngestService(IngestBatchPolicy(rule_version, watermark_ts))
         norm_svc = FluteFeedNormService(FeedNormConfig(rule_version))
         weights = RankWeightVector(rule_version)
         reduce_svc = CutterRankReduceService(weights)
         grad_svc = ChiploadGradStepService(GradStepConfig(rule_version), weights)
+        gate_svc = TearoutRiskGateService(TearoutGateConfig(rule_version))
 
         ingested_parts = [ingest_svc.ingest(part) for part in partitions]
         merged_stats: Dict[str, SpeciesFeedStats] = {}
@@ -108,7 +109,13 @@ class CutterParityProbeService:
             grad_svc.accumulate_microbatch(norm_res.features)
 
         merged_state = reduce_svc.merge_shards(shard_states, "merged")
-        return merged_stats, reduce_svc.finalize_ranking(merged_state), grad_svc.apply_step().updated_weights
+        gate_report = gate_svc.evaluate_state(merged_state, reduce_svc)
+        return (
+            merged_stats,
+            reduce_svc.finalize_ranking(merged_state),
+            grad_svc.apply_step().updated_weights,
+            gate_report,
+        )
 
     @staticmethod
     def _max_stats_delta(base: Dict[str, SpeciesFeedStats], other: Dict[str, SpeciesFeedStats]) -> float:
@@ -146,6 +153,35 @@ class CutterParityProbeService:
             abs(base.raw_score_weight - other.raw_score_weight),
         )
 
+    @staticmethod
+    def _disposition_key(report: TearoutGateReport) -> Tuple[object, ...]:
+        """Canonical key for quarantine, decisions, and per-machine recommendations."""
+        return (
+            tuple(
+                (q.species_code, q.cutter_profile, q.shard_id, q.reason, q.tearout_risk_index)
+                for q in report.quarantined_audits
+            ),
+            tuple(
+                (d.shard_id, d.species_code, d.cutter_profile, d.decision, d.recommended_cutter)
+                for d in report.change_decisions
+            ),
+            tuple(
+                (e.species_code, e.cutter_profile, e.rank_position, e.active_count,
+                 round(e.mean_composite_score, 12), round(e.normalized_weight, 15))
+                for e in report.approved_entries
+            ),
+            tuple(
+                sorted(
+                    (machine, tuple(e.cutter_profile for e in entries))
+                    for machine, entries in report.machine_rankings.items()
+                )
+            ),
+            report.effective_ranking_digest,
+            report.isolated_bucket_count,
+            report.mean_tearout_index,
+            report.drift_alert,
+        )
+
     def verify_five_state_parity(
         self,
         records: Sequence[CutterCandidateRecord],
@@ -154,7 +190,10 @@ class CutterParityProbeService:
         micro_batch_size: int = 5,
     ) -> ParityProbeReport:
         """Verify full, single, micro, shuffled, sharded, padded parity and retraction."""
-        base_stats, base_rank, base_weights = self._run_partitioned_mode([records], rule_version, watermark_ts)
+        base_stats, base_rank, base_weights, base_gate = self._run_partitioned_mode(
+            [records], rule_version, watermark_ts
+        )
+        base_disposition = self._disposition_key(base_gate)
         shuffled = list(records)
         random.Random(1009).shuffle(shuffled)
 
@@ -180,24 +219,28 @@ class CutterParityProbeService:
         comparisons: List[ModeComparison] = []
         max_overall = 0.0
         all_passed = True
+        disposition_all = True
         for name, parts in modes:
-            m_stats, m_rank, m_weights = self._run_partitioned_mode(parts, rule_version, watermark_ts)
+            m_stats, m_rank, m_weights, m_gate = self._run_partitioned_mode(parts, rule_version, watermark_ts)
             s_delta = self._max_stats_delta(base_stats, m_stats)
             ord_ok, r_delta = self._max_rank_delta(base_rank, m_rank)
             g_delta = self._max_weight_delta(base_weights, m_weights)
             dig_ok = base_rank.ranking_digest == m_rank.ranking_digest and base_rank.total_active == m_rank.total_active
+            disp_ok = self._disposition_key(m_gate) == base_disposition
+            disposition_all = disposition_all and disp_ok
             local_max = max(s_delta, r_delta, g_delta)
             max_overall = max(max_overall, local_max)
-            if not (ord_ok and dig_ok and local_max <= self._tolerance):
+            if not (ord_ok and dig_ok and disp_ok and local_max <= self._tolerance):
                 all_passed = False
             comparisons.append(
-                ModeComparison(name, m_rank.total_active, ord_ok, dig_ok, r_delta, s_delta, g_delta)
+                ModeComparison(name, m_rank.total_active, ord_ok, dig_ok, r_delta, s_delta, g_delta, disp_ok)
             )
 
         retract_ok = self._verify_retraction_roundtrip(records, rule_version, watermark_ts)
         return ParityProbeReport(
             rule_version, base_rank.ranking_digest, self._tolerance,
             (all_passed and retract_ok), max_overall, retract_ok, tuple(comparisons),
+            disposition_all_matched=disposition_all,
         )
 
     def _verify_retraction_roundtrip(
@@ -254,7 +297,7 @@ class CutterParityProbeService:
                 running_state = reduce_svc.merge_shards([running_state, shard], "bench-root")
                 grad_svc.accumulate_microbatch(norm.features)
                 grad_svc.apply_step()
-                gate_svc.evaluate(reduce_svc.finalize_ranking(running_state).ranked_entries)
+                gate_svc.evaluate_state(running_state, reduce_svc)
                 for sp, cnt in ing.species_counts.items():
                     species_counts[sp] = species_counts.get(sp, 0) + cnt
                 processed += len(batch_records)

@@ -1,6 +1,7 @@
 """Reverse-grain tearout drift gate and overflow-safe weight normalization facade."""
 
 from .models import (
+    CutterChangeDecision,
     GatedCutterCandidate,
     QuarantinedCutterAudit,
     TearoutGateConfig,
@@ -9,6 +10,7 @@ from .models import (
 from .service import TearoutRiskGateService
 
 __all__ = [
+    "CutterChangeDecision",
     "GatedCutterCandidate",
     "QuarantinedCutterAudit",
     "TearoutGateConfig",

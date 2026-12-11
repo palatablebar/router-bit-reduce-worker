@@ -38,7 +38,15 @@ class CutterProfileAccumulator:
 
 @dataclass(frozen=True)
 class ShardAccumulatorState:
-    """Associative, commutative shard reduction snapshot across species and profiles."""
+    """Associative, commutative shard reduction snapshot across species and profiles.
+
+    ``buckets`` are keyed ``species::cutter_profile`` and drive ``state_digest``.
+    ``shard_buckets`` are keyed ``species::cutter_profile::shard_id`` and mirror the
+    same quantized sums per reporting machine so risk gating can isolate a single
+    worn spindle without touching healthy machines. They are merged/retracted with
+    the same associative Decimal arithmetic but intentionally excluded from
+    ``state_digest`` so existing checkpoint digests remain stable.
+    """
 
     rule_version: int
     shard_label: str
@@ -46,11 +54,16 @@ class ShardAccumulatorState:
     total_masked: int
     buckets: Dict[str, CutterProfileAccumulator] = field(default_factory=dict)
     state_digest: str = ""
+    shard_buckets: Dict[str, CutterProfileAccumulator] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class RankedCutterScore:
-    """Final deterministic ranking entry for one (species, cutter_profile) pair."""
+    """Final deterministic ranking entry for one (species, cutter_profile) pair.
+
+    ``shard_id`` is empty for fleet-wide ranking entries and carries the machine
+    identifier for per-machine risk-gating mean entries.
+    """
 
     species_code: str
     cutter_profile: str
@@ -62,6 +75,7 @@ class RankedCutterScore:
     mean_rpm_z: float
     mean_density_ratio: float
     mean_helix_factor: float
+    shard_id: str = ""
 
 
 @dataclass(frozen=True)

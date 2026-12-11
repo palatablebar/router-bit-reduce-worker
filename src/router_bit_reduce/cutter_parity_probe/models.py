@@ -30,6 +30,7 @@ class ModeComparison:
     max_score_delta: float
     max_stats_delta: float
     max_grad_delta: float
+    disposition_exact_match: bool = True
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class ParityProbeReport:
     max_overall_delta: float
     retraction_exact_match: bool
     comparisons: Tuple[ModeComparison, ...] = field(default_factory=tuple)
+    disposition_all_matched: bool = True
 
 
 @dataclass(frozen=True)

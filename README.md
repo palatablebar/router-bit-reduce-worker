@@ -36,7 +36,7 @@ PYTHONPATH=src python3 -m router_bit_reduce.cli serve --host 127.0.0.1 --port 80
 - `flute_feed_norm`：高基线主轴转速与单齿切屑负载平移中心化缩放、可合并分片矩统计、零方差与空木种桶安全保护。
 - `cutter_rank_reduce`：基于 24 位定点十进制上下文的多木种刃型特征分片归约、五态精确等价重排与迟到刀型精准撤回。
 - `chipload_grad_step`：切屑负载排序权重微批梯度累积、L2 范数限幅、步进衰减调度与规则换版陈旧梯度隔离清空。
-- `tearout_risk_gate`：逆纹崩茬与烧焦风险监测、极端分值平移防上下溢归一化权重、离群刀型隔离与有界滚动漂移告警。
+- `tearout_risk_gate`：逆纹崩茬与烧焦风险监测、极端分值平移防上下溢归一化权重、**按机台（`shard_id`）维度隔离离群刀型**（磨损主轴只退出本机推荐，健康机台仍可选同款，且被隔离数据不再参与其余刀型评分）、换刀决策（`switch_cutter` / `stop_and_inspect` / `keep_running`，附理由）与有界滚动漂移告警。
 - `tooling_snap_wal`：SQLite WAL 规则与快照库（`tooling_rules`、`cutter_commits`、`chipload_snapshots`），支持 `BEGIN IMMEDIATE` 乐观锁、幂等重放与版本回滚。
 - `cutter_parity_probe`：确定性合成工单生成、五态等价对拍验证器与 `tracemalloc` O(N) 内存基准。
 
@@ -48,7 +48,7 @@ PYTHONPATH=src python3 -m router_bit_reduce.cli serve --host 127.0.0.1 --port 80
 
 - `GET /healthz`：服务存活与当前活跃规则版本探针
 - `GET /routes`：查询全部已注册 HTTP 路由
-- `POST /api/v1/tooling/matches`：提交刀具候选批并执行幂等对齐、重排、风险隔离与快照落盘
+- `POST /api/v1/tooling/matches`：提交刀具候选批并执行幂等对齐、重排、风险隔离与快照落盘；响应含 `approved_rankings`（剔除涉险机台贡献后的有效评分）、`machine_rankings`（逐机台推荐单）、`quarantined_audits`（带 `shard_id` 的机台级隔离审计）、`cutter_change_decisions`（是否换刀及理由）与 `effective_ranking_digest`
 - `GET /api/v1/tooling/state`：查询当前活跃规则、权重向量、排序榜单与快照摘要
 - `GET /api/v1/tooling/audit`：查询 WAL 提交记录、快照审计、离群隔离与漂移状态
 - `POST /api/v1/tooling/rollback`：执行版本回滚、新规则发布或迟到批撤回
